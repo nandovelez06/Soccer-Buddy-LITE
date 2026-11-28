@@ -3,19 +3,26 @@ import pandas as pd
 import numpy as np
 import os
 import io
+import base64
+import requests
 from datetime import datetime, timedelta
-import dropbox
-from dropbox.exceptions import ApiError, AuthError
 
 # 1. Configuración de página y estilos personalizados (Modo Oscuro Puro)
 st.set_page_config(page_title="Soccer Buddy LITE Pro", layout="wide", page_icon="⚽")
 
 st.markdown("""
     <style>
+        /* Fondo principal de la app (Negro Puro) y barra lateral (Verde Oscuro) */
         .stApp { background-color: #0d0d0d; }
         [data-testid="stSidebar"] { background-color: #031711; }
+        
+        /* Modificar color de títulos, etiquetas y textos a blanco/crema */
         h1, h2, h3, h4, p, span, label { color: #f5f2eb !important; }
+        
+        /* Ajustar bordes, textos e inputs de formularios */
         .stSlider, .stNumberInput, .stSelectbox, .stDateInput { color: #f5f2eb; }
+        
+        /* Fondo de los contenedores de datos (Metrics) para alta visibilidad */
         div[data-testid="stMetricBlock"] {
             background-color: #07261d;
             border: 1px solid #0d4234;
@@ -25,156 +32,152 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# --- CONFIGURACIÓN GENERAL ---
+# --- PARÁMETROS FISIOLÓGICOS DEL ATLETA ---
 DB_FILE = "historial_lite_analytics.xlsx"
-DROPBOX_PATH = "/historial_lite_analytics.xlsx"
-FC_MAX_HISTORICA = 195  # Ajusta según tu frecuencia cardíaca máxima real
-FC_REPOSO = 58          # Frecuencia cardíaca en reposo estimada
+FC_MAX_HISTORICA = 195  # Frecuencia Cardíaca Máxima real
+FC_REPOSO = 58          # Frecuencia Cardíaca en reposo
 
-COLUMNAS_BASE = [
+COLUMNAS_DB = [
     "Fecha", "Categoría", "Duración (min)", "Esfuerzo (1-10)",
     "Distancia (km)", "Ritmo Medio (min/km)", "Velocidad Máx (km/h)", "Sprints",
     "FC Promedio (bpm)", "FC Máxima (bpm)", "Calorías Activas (kcal)",
-    "Carga sRPE", "Carga TRIMP", "Carga Mecánica", "Eficiencia CV",
-    "Densidad Sprints (sp/min)", "Distancia HSR Est (m)"
+    "Carga sRPE", "Carga TRIMP", "Carga Mecánica",
+    "Eficiencia CV", "Densidad Sprints (sp/min)", "Distancia HSR Est (m)"
 ]
 
-# --- FUNCIONES DE CONEXIÓN Y SINCRONIZACIÓN CON DROPBOX ---
-def obtener_cliente_dropbox():
-    """Inicializa el cliente de Dropbox usando st.secrets (soporta refresh_token o access_token)."""
-    try:
-        if "dropbox" in st.secrets:
-            creds = st.secrets["dropbox"]
-            if "refresh_token" in creds and "app_key" in creds and "app_secret" in creds:
-                return dropbox.Dropbox(
-                    app_key=creds["app_key"],
-                    app_secret=creds["app_secret"],
-                    oauth2_refresh_token=creds["refresh_token"]
-                )
-            elif "access_token" in creds:
-                return dropbox.Dropbox(creds["access_token"])
-    except Exception as e:
-        st.sidebar.error(f"Error configurando secretos de Dropbox: {e}")
-    return None
+# --- FUNCIONES DE PERSISTENCIA EN GITHUB ---
+def obtener_config_github():
+    if "github" in st.secrets:
+        token = st.secrets["github"].get("token", "").strip()
+        repo = st.secrets["github"].get("repo", "").strip()
+        branch = st.secrets["github"].get("branch", "main").strip()
+        if token and repo:
+            return token, repo, branch
+    return None, None, None
 
 def cargar_datos():
-    """Descarga el Excel desde Dropbox. Si no existe, usa respaldo local o crea uno nuevo."""
-    dbx = obtener_cliente_dropbox()
-    df = None
-    origen = "Local"
-
-    if dbx is not None:
+    token, repo, branch = obtener_config_github()
+    if token and repo:
+        url = f"https://api.github.com/repos/{repo}/contents/{DB_FILE}?ref={branch}"
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json"
+        }
         try:
-            _, res = dbx.files_download(DROPBOX_PATH)
-            df = pd.read_excel(io.BytesIO(res.content), engine="openpyxl")
-            # Guardar copia espejo local
-            df.to_excel(DB_FILE, index=False, engine="openpyxl")
-            origen = "Dropbox Cloud ☁️"
-        except ApiError as err:
-            # Si el archivo aún no existe en Dropbox, intentamos cargar el local
-            if os.path.exists(DB_FILE):
-                df = pd.read_excel(DB_FILE, engine="openpyxl")
-                origen = "Local (Pendiente subir a Dropbox)"
+            resp = requests.get(url, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                contenido_b64 = resp.json()["content"]
+                bytes_excel = base64.b64decode(contenido_b64)
+                df = pd.read_excel(io.BytesIO(bytes_excel), engine="openpyxl")
+                for col in COLUMNAS_DB:
+                    if col not in df.columns:
+                        df[col] = 0.0
+                df["Fecha"] = pd.to_datetime(df["Fecha"])
+                return df[COLUMNAS_DB], "☁️ Sincronizado con GitHub"
+            elif resp.status_code == 404:
+                return pd.DataFrame(columns=COLUMNAS_DB), "☁️ Listo para crear Excel en GitHub"
             else:
-                df = pd.DataFrame(columns=COLUMNAS_BASE)
-                origen = "Nueva Base de Datos"
-        except AuthError:
-            st.sidebar.error("❌ Token de Dropbox inválido o expirado.")
+                st.sidebar.warning(f"Aviso GitHub ({resp.status_code}): revisa tu token/repo.")
         except Exception as e:
-            st.sidebar.warning(f"⚠️ No se pudo leer desde Dropbox: {e}")
+            st.sidebar.warning(f"No se pudo conectar a GitHub: {e}")
 
-    if df is None:
-        if os.path.exists(DB_FILE):
-            df = pd.read_excel(DB_FILE, engine="openpyxl")
-            origen = "Local 💾"
-        else:
-            df = pd.DataFrame(columns=COLUMNAS_BASE)
-            origen = "Nueva Base de Datos"
-
-    # Asegurar compatibilidad de columnas (por si vienes de un Excel anterior)
-    for col in COLUMNAS_BASE:
-        if col not in df.columns:
-            if col == "Categoría" and "Tipo Sesión" in df.columns:
-                df["Categoría"] = df["Tipo Sesión"]
-            else:
-                df[col] = 0.0 if col not in ["Fecha", "Categoría"] else ""
-
-    if not df.empty:
+    # Respaldo local si no hay conexión o secrets aún
+    if os.path.exists(DB_FILE):
+        df = pd.read_excel(DB_FILE, engine="openpyxl")
+        for col in COLUMNAS_DB:
+            if col not in df.columns:
+                df[col] = 0.0
         df["Fecha"] = pd.to_datetime(df["Fecha"])
-
-    return df[COLUMNAS_BASE], origen
+        return df[COLUMNAS_DB], "💾 Modo Local (Configura GitHub Secrets)"
+    
+    return pd.DataFrame(columns=COLUMNAS_DB), "🆕 Historial Vacío"
 
 def guardar_datos(df):
-    """Guarda el DataFrame localmente y lo sube/sobrescribe en Dropbox."""
-    df_guardar = df.copy()
-    df_guardar.to_excel(DB_FILE, index=False, engine="openpyxl")
-
-    dbx = obtener_cliente_dropbox()
-    if dbx is not None:
+    # Guardar respaldo local siempre
+    df.to_excel(DB_FILE, index=False, engine="openpyxl")
+    
+    token, repo, branch = obtener_config_github()
+    if token and repo:
+        url = f"https://api.github.com/repos/{repo}/contents/{DB_FILE}"
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json"
+        }
         try:
+            # Consultar SHA actual si el archivo ya existe en el repositorio
+            sha = None
+            get_resp = requests.get(f"{url}?ref={branch}", headers=headers, timeout=10)
+            if get_resp.status_code == 200:
+                sha = get_resp.json().get("sha")
+            
+            # Convertir DataFrame a bytes de Excel en memoria
             buffer = io.BytesIO()
-            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                df_guardar.to_excel(writer, index=False)
-            buffer.seek(0)
-            dbx.files_upload(
-                buffer.read(),
-                DROPBOX_PATH,
-                mode=dropbox.files.WriteMode.overwrite
-            )
-            return True, "Sincronizado en Dropbox ☁️"
+            df.to_excel(buffer, index=False, engine="openpyxl")
+            contenido_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+            
+            payload = {
+                "message": f"Actualización historial Soccer Buddy ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+                "content": contenido_b64,
+                "branch": branch
+            }
+            if sha:
+                payload["sha"] = sha
+                
+            put_resp = requests.put(url, headers=headers, json=payload, timeout=15)
+            if put_resp.status_code in [200, 201]:
+                return True, "☁️ Guardado en GitHub exitosamente"
+            else:
+                return False, f"Error al subir a GitHub ({put_resp.status_code}): {put_resp.text}"
         except Exception as e:
-            return False, f"Guardado local, pero falló Dropbox: {e}"
-    return False, "Guardado solo localmente (Secrets de Dropbox no detectados)"
+            return False, f"Error de red con GitHub: {e}"
+    return True, "💾 Guardado localmente (sin credenciales GitHub)"
 
-# --- MOTOR DE CÁLCULO UNIFICADO (ESTILO STATSPORTS) ---
-def calcular_metricas_multideporte(categoria, duracion, esfuerzo, fc_prom, fc_max, calorias,
-                                   distancia=0.0, vel_max=0.0, sprints=0, ritmo_medio=0.0):
+# --- MOTOR DE CÁLCULO MULTIDEPORTE (ESTILO GPS STATSPORTS) ---
+def calcular_metricas_sesion(categoria, duracion, esfuerzo, distancia, ritmo, vel_max, sprints, fc_prom, fc_max, calorias):
     # 1. Carga Interna Subjetiva (sRPE) - Universal
     carga_srpe = round(duracion * esfuerzo, 1)
-
+    
     # 2. Carga Interna Cardiovascular (TRIMP de Banister por Reserva Cardíaca) - Universal
-    hrr = (fc_prom - FC_REPOSO) / (FC_MAX_HISTORICA - FC_REPOSO)
-    hrr = max(0.05, min(hrr, 1.2))
-    carga_trimp = round(duracion * hrr * (0.64 * np.exp(1.92 * hrr)), 1)
-
-    # 3. Métricas Mecánicas / Externas según Categoría
+    hrr = max(0.0, min(1.2, (fc_prom - FC_REPOSO) / (FC_MAX_HISTORICA - FC_REPOSO)))
+    factor_exp = 0.64 * np.exp(1.92 * hrr)
+    carga_trimp = round(duracion * hrr * factor_exp, 1)
+    
+    # 3. Métricas Específicas y Carga Mecánica/Neuromuscular por Categoría
     if categoria in ["Entrenamiento de Futbol", "Partido futbol 11", "Partido futbol 5"]:
-        densidad_sprints = round(sprints / duracion, 2) if duracion > 0 else 0.0
-        # Fútbol 5 tiene mayor densidad de frenadas y giros por minuto
-        factor_intensidad = 1.15 if categoria == "Partido futbol 5" else (1.05 if categoria == "Partido futbol 11" else 1.0)
-        carga_mecanica = round(((distancia * 95) + (sprints * 14)) * factor_intensidad, 1)
-        # Estimación de Distancia a Alta Intensidad (HSR > 19.8 km/h)
-        distancia_hsr = round((distancia * 1000 * 0.08) + (sprints * 18), 1)
-        eficiencia_cv = round((distancia * 1000) / fc_prom, 2) if fc_prom > 0 else 0.0
         ritmo_calc = round(duracion / distancia, 2) if distancia > 0 else 0.0
-
+        densidad_sprints = round(sprints / duracion, 2) if duracion > 0 else 0.0
+        # Estimación de metros a alta intensidad (HSR > 19.8 km/h)
+        distancia_hsr = round((distancia * 1000 * 0.08) + (sprints * 18.0), 1)
+        # Fútbol 5 tiene mayor densidad de frenadas y giros por minuto
+        factor_formato = 1.15 if categoria == "Partido futbol 5" else (1.05 if categoria == "Partido futbol 11" else 1.0)
+        carga_mecanica = round(((distancia * 95) + (sprints * 14) + (distancia_hsr * 0.15)) * factor_formato, 1)
+        eficiencia_cv = round((distancia * 1000) / fc_prom, 2) if fc_prom > 0 else 0.0
+        
     elif categoria == "Salida a correr":
+        ritmo_calc = round(ritmo, 2)
+        vel_max = round(60.0 / ritmo, 1) if ritmo > 0 else 0.0
         sprints = 0
         densidad_sprints = 0.0
-        ritmo_calc = ritmo_medio
-        vel_max = round(60 / ritmo_medio, 1) if ritmo_medio > 0 else 0.0
-        # Impacto mecánico continuo de carrera
-        carga_mecanica = round(distancia * 110, 1)
-        # Si el ritmo es rápido (< 4:30 min/km), suma metros de alta intensidad
-        factor_hsr = 0.25 if (0 < ritmo_medio <= 4.5) else (0.10 if ritmo_medio <= 5.2 else 0.02)
-        distancia_hsr = round(distancia * 1000 * factor_hsr, 1)
+        # Si el ritmo promedio es rápido (< 4:45 min/km), se estima fracción en zona de alta velocidad
+        factor_ritmo = max(0.0, (5.5 - ritmo) / 2.5) if 0 < ritmo < 5.5 else 0.0
+        distancia_hsr = round((distancia * 1000) * min(0.6, factor_ritmo), 1)
+        carga_mecanica = round((distancia * 105) + (distancia_hsr * 0.12), 1)
         eficiencia_cv = round((distancia * 1000) / fc_prom, 2) if fc_prom > 0 else 0.0
-
+        
     else:  # Entrenamiento de fuerza
         distancia = 0.0
+        ritmo_calc = 0.0
         vel_max = 0.0
         sprints = 0
         densidad_sprints = 0.0
-        ritmo_calc = 0.0
         distancia_hsr = 0.0
-        # Carga neuromuscular equivalente basada en sRPE e intensidad calórica
-        densidad_cal = calorias / duracion if duracion > 0 else 5.0
-        carga_mecanica = round((carga_srpe * 0.85) + (densidad_cal * 8), 1)
+        # Equivalente de fatiga neuromuscular por trabajo de fuerza y densidad calórica
+        carga_mecanica = round((carga_srpe * 0.85) + (calorias * 0.15), 1)
         eficiencia_cv = round(calorias / fc_prom, 2) if fc_prom > 0 else 0.0
 
     return {
         "Distancia (km)": round(distancia, 2),
-        "Ritmo Medio (min/km)": round(ritmo_calc, 2),
+        "Ritmo Medio (min/km)": ritmo_calc,
         "Velocidad Máx (km/h)": round(vel_max, 1),
         "Sprints": int(sprints),
         "Carga sRPE": carga_srpe,
@@ -185,7 +188,7 @@ def calcular_metricas_multideporte(categoria, duracion, esfuerzo, fc_prom, fc_ma
         "Distancia HSR Est (m)": distancia_hsr
     }
 
-# --- CARGA INICIAL DE DATOS ---
+# Cargar datos iniciales
 df_historial, estado_sync = cargar_datos()
 
 # --- BARRA LATERAL IZQUIERDA ---
@@ -195,217 +198,197 @@ with st.sidebar:
         st.image(logo_path, use_container_width=True)
     else:
         st.markdown("## ⚽ Soccer Buddy LITE")
-
-    st.caption(f"Estado DB: **{estado_sync}**")
-    if st.button("🔄 Sincronizar desde Dropbox", use_container_width=True):
-        st.rerun()
-
+    
+    st.caption(f"Estado: {estado_sync}")
     st.divider()
     st.markdown("### 📝 Registrar Nueva Sesión")
-
-    # Selector de categoría FUERA del form para que los campos cambien dinámicamente
-    categoria = st.selectbox(
-        "Categoría de Sesión",
-        [
-            "Entrenamiento de Futbol",
-            "Partido futbol 11",
-            "Partido futbol 5",
-            "Salida a correr",
-            "Entrenamiento de fuerza"
-        ]
-    )
-
+    
+    # Selector fuera del formulario para actualizar campos dinámicamente
+    categorias = [
+        "Entrenamiento de Futbol",
+        "Partido futbol 11",
+        "Partido futbol 5",
+        "Salida a correr",
+        "Entrenamiento de fuerza"
+    ]
+    categoria = st.selectbox("Categoría de Sesión", categorias)
+    
     with st.form("form_registro", clear_on_submit=True):
         fecha = st.date_input("Fecha de la Sesión", datetime.today())
-        duracion = st.number_input("Duración Total (min)", min_value=1, max_value=300, value=60)
+        duracion = st.number_input("Duración Total (minutos)", min_value=1, max_value=300, value=60)
         esfuerzo = st.slider("Esfuerzo Percibido (RPE 1-10)", 1, 10, 7)
-
-        # Inputs dinámicos según fuente (Pitch Pulse vs Apple Watch Entreno)
+        
         distancia = 0.0
+        ritmo = 0.0
         vel_max = 0.0
         sprints = 0
-        ritmo_medio = 0.0
-
+        
         if categoria in ["Entrenamiento de Futbol", "Partido futbol 11", "Partido futbol 5"]:
             st.markdown("**Datos Pitch Pulse (Apple Watch):**")
-            distancia = st.number_input("Distancia Total (km)", min_value=0.0, max_value=25.0, value=6.0, step=0.1)
+            distancia = st.number_input("Distancia Total (km)", min_value=0.0, max_value=25.0, value=6.2, step=0.1)
             vel_max = st.number_input("Velocidad Máxima (km/h)", min_value=0.0, max_value=45.0, value=25.0, step=0.1)
             sprints = st.number_input("Sprints Realizados", min_value=0, max_value=120, value=14)
-
+            
         elif categoria == "Salida a correr":
-            st.markdown("**Datos App Entreno (Apple Watch):**")
-            distancia = st.number_input("Distancia Recorrida (km)", min_value=0.1, max_value=50.0, value=5.0, step=0.1)
-            ritmo_medio = st.number_input("Ritmo Medio (min/km, ej: 5.15)", min_value=2.0, max_value=15.0, value=5.10, step=0.05)
-
+            st.markdown("**Datos App Entreno (Carrera):**")
+            distancia = st.number_input("Distancia Recorrida (km)", min_value=0.1, max_value=45.0, value=5.0, step=0.1)
+            ritmo = st.number_input("Ritmo Medio (min/km, ej: 5.15)", min_value=2.0, max_value=15.0, value=5.10, step=0.05)
+            
         else:
-            st.info("💪 Modo Fuerza: Se calculará la carga interna y neuromuscular con tu FC, duración y RPE.")
-
-        st.markdown("**Métricas Cardiovasculares (Apple Watch):**")
+            st.info("💪 Fuerza: Se registrará carga cardiovascular y fatiga neuromuscular.")
+            
+        st.markdown("**Datos Cardiovasculares (Apple Watch):**")
         fc_prom = st.number_input("FC Promedio (bpm)", min_value=40, max_value=220, value=148)
-        fc_max = st.number_input("FC Máxima (bpm)", min_value=40, max_value=220, value=180)
-        calorias = st.number_input("Calorías Activas (kcal)", min_value=0, max_value=3000, value=550)
-
-        submit = st.form_submit_button("💾 Guardar y Subir a Dropbox", use_container_width=True)
-
+        fc_max = st.number_input("FC Máxima (bpm)", min_value=40, max_value=220, value=178)
+        calorias = st.number_input("Calorías Activas (kcal)", min_value=0, max_value=2500, value=520)
+        
+        submit = st.form_submit_button("💾 Guardar Sesión")
+        
         if submit:
-            metricas = calcular_metricas_multideporte(
-                categoria=categoria,
-                duracion=duracion,
-                esfuerzo=esfuerzo,
-                fc_prom=fc_prom,
-                fc_max=fc_max,
-                calorias=calorias,
-                distancia=distancia,
-                vel_max=vel_max,
-                sprints=sprints,
-                ritmo_medio=ritmo_medio
+            metricas = calcular_metricas_sesion(
+                categoria, duracion, esfuerzo, distancia, ritmo, vel_max, sprints, fc_prom, fc_max, calorias
             )
-
+            
             nueva_fila = {
                 "Fecha": pd.to_datetime(fecha),
                 "Categoría": categoria,
                 "Duración (min)": duracion,
                 "Esfuerzo (1-10)": esfuerzo,
-                "Distancia (km)": metricas["Distancia (km)"],
-                "Ritmo Medio (min/km)": metricas["Ritmo Medio (min/km)"],
-                "Velocidad Máx (km/h)": metricas["Velocidad Máx (km/h)"],
-                "Sprints": metricas["Sprints"],
                 "FC Promedio (bpm)": fc_prom,
                 "FC Máxima (bpm)": fc_max,
                 "Calorías Activas (kcal)": calorias,
-                "Carga sRPE": metricas["Carga sRPE"],
-                "Carga TRIMP": metricas["Carga TRIMP"],
-                "Carga Mecánica": metricas["Carga Mecánica"],
-                "Eficiencia CV": metricas["Eficiencia CV"],
-                "Densidad Sprints (sp/min)": metricas["Densidad Sprints (sp/min)"],
-                "Distancia HSR Est (m)": metricas["Distancia HSR Est (m)"]
+                **metricas
             }
-
+            
             df_historial = pd.concat([df_historial, pd.DataFrame([nueva_fila])], ignore_index=True)
+            df_historial = df_historial.sort_values(by="Fecha").reset_index(drop=True)
             ok, msg = guardar_datos(df_historial)
             if ok:
                 st.success(msg)
+                st.rerun()
             else:
-                st.warning(msg)
-            st.rerun()
+                st.error(msg)
 
-# --- CUERPO PRINCIPAL (DASHBOARD PRO) ---
-st.title("⚽ Soccer Buddy - Versión LITE Pro")
-st.subheader("Control Integral de Carga, Fatiga y Prevención de Lesiones (Multideporte)")
+# --- CUERPO PRINCIPAL (DASHBOARD) ---
+st.title("⚽ Soccer Buddy - LITE Pro Multideporte")
+st.subheader("Control Integrado de Carga (Fútbol + Carrera + Fuerza) y Prevención de Lesiones")
 
 if not df_historial.empty:
     df_historial = df_historial.sort_values(by="Fecha").reset_index(drop=True)
-    ultima_fecha = df_historial["Fecha"].max()
-
-    # Agrupar por día calendario (fundamental si haces pesas en la mañana y fútbol en la noche)
-    df_diario = df_historial.groupby(df_historial["Fecha"].dt.date).agg({
-        "Carga TRIMP": "sum",
-        "Carga sRPE": "sum",
-        "Carga Mecánica": "sum",
-        "Distancia (km)": "sum",
-        "Distancia HSR Est (m)": "sum"
-    }).reset_index()
-    df_diario["Fecha"] = pd.to_datetime(df_diario["Fecha"])
-
-    # --- 1. CÁLCULO DE ACWR (7:28 DÍAS) UNIFICADO ---
-    carga_aguda = df_diario[df_diario["Fecha"] >= (ultima_fecha - timedelta(days=6))]["Carga TRIMP"].sum()
-    carga_cronica_28 = df_diario[df_diario["Fecha"] >= (ultima_fecha - timedelta(days=27))]["Carga TRIMP"].sum()
-    carga_cronica_sem = carga_cronica_28 / 4.0 if carga_cronica_28 > 0 else 1.0
-    acwr = round(carga_aguda / carga_cronica_sem, 2)
-
-    # --- 2. ÍNDICE DE MONOTONÍA Y TENSIÓN (FOSTER) ---
-    rango_7d = pd.date_range(end=ultima_fecha.date(), periods=7)
-    cargas_7d = []
-    for d in rango_7d:
-        val = df_diario[df_diario["Fecha"].dt.date == d.date()]["Carga sRPE"].sum()
-        cargas_7d.append(val)
-    media_7d = np.mean(cargas_7d)
-    std_7d = np.std(cargas_7d)
+    hoy = pd.to_datetime(datetime.today().date())
+    fecha_ref = max(df_historial["Fecha"].max(), hoy)
+    
+    # Agrupación diaria para manejar días con doble sesión (ej. Fuerza + Fútbol)
+    rango_28d = pd.date_range(end=fecha_ref, periods=28, freq="D")
+    df_diario = (
+        df_historial.groupby("Fecha")[["Carga TRIMP", "Carga sRPE", "Carga Mecánica", "Distancia (km)", "Distancia HSR Est (m)"]]
+        .sum()
+        .reindex(rango_28d, fill_value=0.0)
+    )
+    
+    # Cálculos de Prevención de Lesiones (Últimos 7 días vs Promedio Semanal 28 días)
+    carga_aguda_trimp = df_diario.iloc[-7:]["Carga TRIMP"].sum()
+    carga_cronica_trimp = df_diario["Carga TRIMP"].sum() / 4.0
+    acwr_global = round(carga_aguda_trimp / carga_cronica_trimp, 2) if carga_cronica_trimp > 0 else 0.0
+    
+    carga_aguda_mec = df_diario.iloc[-7:]["Carga Mecánica"].sum()
+    carga_cronica_mec = df_diario["Carga Mecánica"].sum() / 4.0
+    acwr_mecanico = round(carga_aguda_mec / carga_cronica_mec, 2) if carga_cronica_mec > 0 else 0.0
+    
+    # Índice de Monotonía y Tensión (Foster) de los últimos 7 días
+    cargas_7d = df_diario.iloc[-7:]["Carga sRPE"]
+    media_7d = cargas_7d.mean()
+    std_7d = cargas_7d.std(ddof=0)
     monotonia = round(media_7d / std_7d, 2) if std_7d > 0 else 0.0
-    tension = round(sum(cargas_7d) * monotonia, 0)
-
-    # Clasificación del Semáforo Científico
-    if acwr < 0.8:
-        estado_semaforo = "🟢 BAJO (Sub-entrenamiento / Descarga)"
-        color_banner = "#1e8449"
-        detalle_semaforo = "Carga aguda inferior a tu base crónica de 28 días. Buen estado de frescura, pero vigila no perder adaptación."
-    elif 0.8 <= acwr <= 1.3:
-        estado_semaforo = "🟢 ÓPTIMO (Sweet Spot - Riesgo Mínimo)"
+    tension_strain = round(cargas_7d.sum() * monotonia, 0)
+    
+    # --- SEMÁFORO DE RIESGO DE LESIÓN ---
+    st.write("### 🛡️ Semáforo de Riesgo de Lesión y Fatiga Acumulada")
+    
+    if acwr_global < 0.8:
+        estado_semaforo = "🔵 BAJO (Sub-entrenamiento / Recuperación)"
+        color_banner = "#2980b9"
+        detalle_semaforo = "Carga semanal inferior a tu promedio mensual. Ideal tras semanas exigentes, pero vigila no perder ritmo competitivo."
+    elif 0.8 <= acwr_global <= 1.3:
+        estado_semaforo = "🟢 ÓPTIMO (Zona Dulce de Rendimiento)"
         color_banner = "#27ae60"
-        detalle_semaforo = "Equilibrio ideal entre fútbol, carrera y fuerza. Estás construyendo tolerancia sin disparar el riesgo de lesión."
-    elif 1.3 < acwr <= 1.5:
-        estado_semaforo = "🟡 PRECAUCIÓN (Acumulación de Fatiga)"
+        detalle_semaforo = "Equilibrio ideal entre fútbol, carrera y fuerza. Estás construyendo adaptación con mínimo riesgo de lesión."
+    elif 1.3 < acwr_global <= 1.5:
+        estado_semaforo = "🟡 PRECAUCIÓN (Fatiga Aguda Elevada)"
         color_banner = "#d4ac0d"
-        detalle_semaforo = "Pico moderado de carga semanal. Modera el volumen de pesas o carrera antes de tu próximo partido."
+        detalle_semaforo = "El volumen acumulado de esta semana subió rápido. Modera el impacto en pesas o sprints antes de tu próximo partido."
     else:
-        estado_semaforo = "🔴 PELIGRO (Sobrecarga / Alto Riesgo de Lesión)"
+        estado_semaforo = "🔴 PELIGRO (Sobreentrenamiento / Alto Riesgo)"
         color_banner = "#c0392b"
-        detalle_semaforo = "Incremento brusco de carga (>1.5). Prioriza recuperación activa, sueño y descarga muscular."
+        detalle_semaforo = "Pico crítico de carga semanal. Prioriza descanso, movilidad y descarga muscular para evitar lesiones de tejidos blandos."
 
     st.markdown(f"""
-    <div style="background-color:{color_banner}; padding:18px; border-radius:10px; text-align:center; margin-bottom: 12px;">
-        <h2 style="color:white !important; margin:0; font-weight: bold;">Ratio ACWR Global: {acwr}</h2>
-        <h4 style="color:white !important; margin:5px 0 0 0;">{estado_semaforo}</h4>
+    <div style="background-color:{color_banner}; padding:18px; border-radius:8px; text-align:center; margin-bottom: 12px;">
+        <h2 style="color:white !important; margin:0; font-weight: bold;">ACWR Global: {acwr_global} | ACWR Mecánico: {acwr_mecanico}</h2>
+        <h4 style="color:white !important; margin:6px 0 0 0;">{estado_semaforo}</h4>
     </div>
     """, unsafe_allow_html=True)
     st.caption(f"ℹ️ *{detalle_semaforo}*")
-
-    # KPIs Globales de Fatiga y Carga Semanal
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Carga Aguda (7d TRIMP)", f"{round(carga_aguda, 1)}")
-    k2.metric("Base Crónica (Prom. 28d)", f"{round(carga_cronica_sem, 1)}")
-    k3.metric("Monotonía Semanal", f"{monotonia}", help="Ideal < 2.0. Valores altos indican falta de días de recuperación real.")
-    k4.metric("Tensión (Strain)", f"{int(tension)}", help="Carga semanal x Monotonía. Mide el estrés global de la semana.")
-
+    
+    # Tarjetas de resumen semanal (7 días)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Carga Semanal (sRPE)", f"{int(cargas_7d.sum())} AU", help="Suma de Duración x RPE en los últimos 7 días.")
+    c2.metric("Carga Mecánica (7d)", f"{int(carga_aguda_mec)} pts", help="Impacto neuromuscular combinado de fútbol, carrera y pesas.")
+    c3.metric("Monotonía Semanal", f"{monotonia}", delta="Ideal < 2.0", delta_color="off")
+    c4.metric("Tensión (Strain)", f"{int(tension_strain)}", help="Índice de estrés acumulado (Carga Semanal x Monotonía).")
+    
     st.divider()
-
-    # Métricas de la última sesión
-    ultima_sesion = df_historial.iloc[-1]
-    st.write(f"### 📊 Última Sesión Registrada: **{ultima_sesion['Categoría']}** ({ultima_sesion['Fecha'].strftime('%d/%m/%Y')})")
-
+    
+    # --- MÉTRICAS DE LA ÚLTIMA SESIÓN ---
+    ultima = df_historial.iloc[-1]
+    st.write(f"### 📊 Última Sesión Registrada: {ultima['Categoría']} ({ultima['Fecha'].strftime('%d/%m/%Y')})")
+    
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Carga sRPE", f"{ultima_sesion['Carga sRPE']}")
-    m2.metric("Carga TRIMP", f"{ultima_sesion['Carga TRIMP']}")
-    m3.metric("Carga Mecánica", f"{ultima_sesion['Carga Mecánica']}")
-    m4.metric("Eficiencia CV", f"{ultima_sesion['Eficiencia CV']}")
-    m5.metric("Dist. HSR Est.", f"{int(ultima_sesion['Distancia HSR Est (m)'])} m")
-
+    m1.metric("Carga TRIMP", f"{ultima['Carga TRIMP']}")
+    m2.metric("Carga Mecánica", f"{ultima['Carga Mecánica']}")
+    m3.metric("Distancia", f"{ultima['Distancia (km)']} km")
+    m4.metric("HSR Estimado", f"{int(ultima['Distancia HSR Est (m)'])} m")
+    m5.metric("Eficiencia CV", f"{ultima['Eficiencia CV']}")
+    
     st.divider()
-
+    
     # --- GRÁFICOS TIPO GPS PROFESIONAL ---
-    col_g1, col_g2 = st.columns(2)
-
+    st.write("### 📈 Evolución de Carga Diaria y Distribución por Categoría")
+    col_g1, col_g2 = st.columns([2, 1])
+    
     with col_g1:
-        st.write("### 📈 Evolución de Carga Interna vs. Mecánica")
-        df_chart = df_diario.set_index("Fecha")[["Carga TRIMP", "Carga Mecánica"]]
-        st.line_chart(df_chart)
-
+        st.markdown("**Carga Cardiovascular (TRIMP) vs Carga Mecánica (Últimos 28 días)**")
+        df_grafico = df_diario[["Carga TRIMP", "Carga Mecánica"]].copy()
+        df_grafico.index = df_grafico.index.strftime("%d/%m")
+        st.bar_chart(df_grafico)
+        
     with col_g2:
-        st.write("### 🧩 Distribución de Carga por Categoría")
-        df_cat = df_historial.groupby("Categoría")["Carga TRIMP"].sum()
+        st.markdown("**Aporte de Carga sRPE por Disciplina**")
+        df_cat = df_historial.groupby("Categoría")["Carga sRPE"].sum()
         st.bar_chart(df_cat)
-
+        
     st.divider()
-
+    
     # --- HISTORIAL Y GESTIÓN DE REGISTROS ---
-    with st.expander("📋 Ver Historial Completo y Gestión de Registros", expanded=False):
-        df_mostrar = df_historial.sort_values(by="Fecha", ascending=False).copy()
+    with st.expander("📋 Ver Historial Completo / Eliminar Registros", expanded=False):
+        df_mostrar = df_historial.copy()
         df_mostrar["Fecha"] = df_mostrar["Fecha"].dt.strftime("%Y-%m-%d")
-        st.dataframe(df_mostrar, use_container_width=True)
-
-        if len(df_historial) > 0:
-            st.markdown("#### 🗑️ Eliminar un registro")
-            opciones_borrar = [
-                f"{idx} | {row['Fecha'].strftime('%Y-%m-%d')} - {row['Categoría']} ({row['Duración (min)']} min)"
-                for idx, row in df_historial.iterrows()
-            ]
-            seleccion = st.selectbox("Selecciona el registro a eliminar:", opciones_borrar)
-            if st.button("Eliminar registro seleccionado"):
-                idx_borrar = int(seleccion.split(" | ")[0])
-                df_historial = df_historial.drop(index=idx_borrar).reset_index(drop=True)
-                ok, msg = guardar_datos(df_historial)
-                st.success(f"Registro eliminado. {msg}")
+        st.dataframe(df_mostrar.iloc[::-1], use_container_width=True)
+        
+        st.markdown("#### 🗑️ Eliminar un registro específico")
+        opciones_borrar = [
+            f"{idx} | {row['Fecha'].strftime('%Y-%m-%d')} - {row['Categoría']} ({row['Duración (min)']} min)"
+            for idx, row in df_historial.iterrows()
+        ]
+        seleccion_borrar = st.selectbox("Selecciona la sesión a eliminar:", opciones_borrar[::-1])
+        if st.button("Eliminar Registro Seleccionado"):
+            idx_borrar = int(seleccion_borrar.split(" | ")[0])
+            df_historial = df_historial.drop(index=idx_borrar).reset_index(drop=True)
+            ok, msg = guardar_datos(df_historial)
+            if ok:
+                st.success("Registro eliminado y sincronizado.")
                 st.rerun()
-
+            else:
+                st.error(msg)
 else:
-    st.info("👋 ¡Bienvenido a Soccer Buddy LITE Pro! Registra tu primera sesión de Fútbol, Carrera o Fuerza en la barra lateral izquierda para comenzar a calcular tu ACWR y prevenir lesiones.")
+    st.info("👋 Bienvenido a Soccer Buddy LITE Pro. Registra tu primera sesión en la barra lateral izquierda (Fútbol, Carrera o Fuerza) para activar el monitoreo de fatiga y riesgo de lesión.")
