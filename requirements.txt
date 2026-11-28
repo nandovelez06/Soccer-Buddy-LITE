@@ -6,3 +6,4 @@ openpyxl
 Pillow
 st-files-connection
 gspread
+dropbox
