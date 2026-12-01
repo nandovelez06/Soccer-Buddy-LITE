@@ -59,7 +59,9 @@ CATEGORIAS = [
     "🏟️ Partido futbol 11",
     "👟 Partido futbol 5",
     "🏃 Salida a correr",
-    "🏋️ Entrenamiento de fuerza"
+    "🏋️ Entrenamiento de fuerza",
+    "⚡ Entrenamiento extra",
+    "🧘 Descanso (Estiramiento y movilidad)"
 ]
 
 MAPA_CATEGORIAS_LIMPIAS = {
@@ -68,11 +70,15 @@ MAPA_CATEGORIAS_LIMPIAS = {
     "👟 Partido futbol 5": "Partido futbol 5",
     "🏃 Salida a correr": "Salida a correr",
     "🏋️ Entrenamiento de fuerza": "Entrenamiento de fuerza",
+    "⚡ Entrenamiento extra": "Entrenamiento extra",
+    "🧘 Descanso (Estiramiento y movilidad)": "Descanso (Estiramiento y movilidad)",
     "Entrenamiento de Futbol": "Entrenamiento de Futbol",
     "Partido futbol 11": "Partido futbol 11",
     "Partido futbol 5": "Partido futbol 5",
     "Salida a correr": "Salida a correr",
-    "Entrenamiento de fuerza": "Entrenamiento de fuerza"
+    "Entrenamiento de fuerza": "Entrenamiento de fuerza",
+    "Entrenamiento extra": "Entrenamiento extra",
+    "Descanso (Estiramiento y movilidad)": "Descanso (Estiramiento y movilidad)"
 }
 
 COLUMNAS_DB = [
@@ -107,7 +113,10 @@ def rescatar_categoria_fila(row):
         return val
     dist = float(row.get("Distancia (km)", 0) or 0)
     sprints = int(row.get("Sprints", 0) or 0)
-    if dist == 0 and sprints == 0:
+    carga_srpe = float(row.get("Carga sRPE", 0) or 0)
+    if dist == 0 and sprints == 0 and carga_srpe == 0:
+        return "Descanso (Estiramiento y movilidad)"
+    elif dist == 0 and sprints == 0:
         return "Entrenamiento de fuerza"
     elif dist > 0 and sprints == 0:
         return "Salida a correr"
@@ -118,6 +127,17 @@ def rescatar_categoria_fila(row):
 # 3. MOTOR DE CÁLCULO UNIFICADO (ESTILO GPS STATSPORTS)
 # -------------------------------------------------------------------------
 def calcular_metricas_sesion(cat_limpia, duracion, esfuerzo, distancia, vel_max, ritmo, sprints, cadencia, fc_prom, fc_max_p, fc_rep_p):
+    # El día de descanso (estiramiento y movilidad articular) no genera carga (0 en todas las cargas)
+    if cat_limpia == "Descanso (Estiramiento y movilidad)":
+        return {
+            "Carga sRPE": 0.0,
+            "Carga TRIMP": 0.0,
+            "Carga Mecánica": 0.0,
+            "Eficiencia CV": 0.0,
+            "Densidad Sprints (sp/min)": 0.0,
+            "Distancia HSR Est (m)": 0.0
+        }
+
     carga_srpe = round(float(duracion) * float(esfuerzo), 1)
     rango_fc = max(float(fc_max_p) - float(fc_rep_p), 40.0)
     hrr = np.clip((float(fc_prom) - float(fc_rep_p)) / rango_fc, 0.0, 1.2)
@@ -139,6 +159,19 @@ def calcular_metricas_sesion(cat_limpia, duracion, esfuerzo, distancia, vel_max,
         carga_mecanica = round((distancia * 35.0) / factor_ritmo, 1)
         distancia_hsr = round((distancia * 1000) * 0.25, 1) if (0 < ritmo <= 4.30) else 0.0
         eficiencia_cv = round((distancia * 1000) / fc_prom, 2) if fc_prom > 0 else 0.0
+
+    elif cat_limpia == "Entrenamiento extra":
+        densidad_sprints = round(sprints / duracion, 2) if (duracion > 0 and sprints > 0) else 0.0
+        if distancia > 0:
+            factor_vel = max(vel_max / 22.0, 0.8) if vel_max > 0 else 1.0
+            carga_mecanica = round((distancia * 38.0) + (sprints * 12.0 * factor_vel), 1)
+            proporcion_hsr = np.clip(0.08 + (densidad_sprints * 0.25), 0.05, 0.30) if sprints > 0 else 0.0
+            distancia_hsr = round((distancia * 1000) * proporcion_hsr, 1)
+            eficiencia_cv = round((distancia * 1000) / fc_prom, 2) if fc_prom > 0 else 0.0
+        else:
+            carga_mecanica = round(carga_srpe * 0.50, 1)
+            distancia_hsr = 0.0
+            eficiencia_cv = 0.0
 
     else:  # Entrenamiento de fuerza
         densidad_sprints = 0.0
@@ -181,6 +214,16 @@ def recalcular_historial_jugador(df_completo, jugador, nueva_fc_max, nueva_fc_re
             df_upd.at[idx, k] = v
     return df_upd
 
+def normalizar_dataframe(df):
+    for col in COLUMNAS_DB:
+        if col not in df.columns:
+            df[col] = 0 if col not in ["Jugador", "Fecha", "Tipo Sesión"] else ""
+    df = df[COLUMNAS_DB].copy()
+    if not df.empty:
+        df["Tipo Sesión"] = df.apply(rescatar_categoria_fila, axis=1)
+        df["Fecha"] = pd.to_datetime(df["Fecha"], errors="coerce").dt.strftime("%Y-%m-%d")
+    return df
+
 # -------------------------------------------------------------------------
 # 4. CONEXIÓN Y PERSISTENCIA CON GITHUB
 # -------------------------------------------------------------------------
@@ -195,435 +238,380 @@ def cargar_datos_github():
 
     token = st.secrets["github"]["token"]
     repo = st.secrets["github"]["repo"]
-    url = f"https://api.github.com/repos/{repo}/contents/{DB_FILE}"
+    branch = st.secrets["github"].get("branch", "main")
+    url = f"https://api.github.com/repos/{repo}/contents/{DB_FILE}?ref={branch}"
     headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
 
     try:
-        r = requests.get(url, headers=headers, timeout=12)
+        r = requests.get(url, headers=headers, timeout=10)
         if r.status_code == 200:
-            contenido_b64 = r.json()["content"]
-            bytes_excel = base64.b64decode(contenido_b64)
-            with open(DB_FILE, "wb") as f:
-                f.write(bytes_excel)
-            df = pd.read_excel(io.BytesIO(bytes_excel), engine="openpyxl")
-            return normalizar_dataframe(df), "github_ok"
+            contenido = base64.b64decode(r.json()["content"])
+            df = pd.read_excel(io.BytesIO(contenido), engine="openpyxl")
+            return normalizar_dataframe(df), r.json()["sha"]
         elif r.status_code == 404:
-            return pd.DataFrame(columns=COLUMNAS_DB), "github_nuevo"
-        else:
-            return pd.DataFrame(columns=COLUMNAS_DB), f"error_{r.status_code}"
+            return pd.DataFrame(columns=COLUMNAS_DB), None
     except Exception as e:
-        if os.path.exists(DB_FILE):
-            return normalizar_dataframe(pd.read_excel(DB_FILE, engine="openpyxl")), "local_fallback"
-        return pd.DataFrame(columns=COLUMNAS_DB), f"error_red: {e}"
+        st.warning(f"No se pudo conectar con GitHub ({e}). Usando respaldo local.")
 
-def guardar_datos_github(df, mensaje_commit="Actualizar registros Soccer Buddy LITE"):
-    df_guardar = df.copy()
-    if not df_guardar.empty:
-        df_guardar["Fecha"] = pd.to_datetime(df_guardar["Fecha"]).dt.strftime("%Y-%m-%d")
-    df_guardar.to_excel(DB_FILE, index=False, engine="openpyxl")
+    if os.path.exists(DB_FILE):
+        return normalizar_dataframe(pd.read_excel(DB_FILE, engine="openpyxl")), "local"
+    return pd.DataFrame(columns=COLUMNAS_DB), "vacio"
+
+def guardar_datos_github(df, mensaje_commit="Actualización historial Soccer Buddy LITE"):
+    df = normalizar_dataframe(df)
+    df.to_excel(DB_FILE, index=False, engine="openpyxl")
 
     if not github_config_valida():
-        return True, "Guardado localmente (sin GitHub Secrets)."
+        return True
 
     token = st.secrets["github"]["token"]
     repo = st.secrets["github"]["repo"]
+    branch = st.secrets["github"].get("branch", "main")
     url = f"https://api.github.com/repos/{repo}/contents/{DB_FILE}"
     headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
 
+    sha = None
     try:
-        sha = None
-        r_get = requests.get(url, headers=headers, timeout=12)
+        r_get = requests.get(f"{url}?ref={branch}", headers=headers, timeout=10)
         if r_get.status_code == 200:
-            sha = r_get.json().get("sha")
+            sha = r_get.json()["sha"]
+    except Exception:
+        pass
 
-        buffer = io.BytesIO()
-        df_guardar.to_excel(buffer, index=False, engine="openpyxl")
-        b64_content = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    buffer = io.BytesIO()
+    df.to_excel(buffer, index=False, engine="openpyxl")
+    b64_content = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
-        payload = {"message": mensaje_commit, "content": b64_content}
-        if sha:
-            payload["sha"] = sha
-
-        r_put = requests.put(url, headers=headers, json=payload, timeout=15)
-        if r_put.status_code in [200, 201]:
-            return True, "☁️ Sincronizado en GitHub"
-        return False, f"Error GitHub ({r_put.status_code}): {r_put.text}"
-    except Exception as e:
-        return False, f"Error de conexión con GitHub: {e}"
-
-def normalizar_dataframe(df):
-    if df.empty:
-        return pd.DataFrame(columns=COLUMNAS_DB)
-
-    if "Tipo Sesion" in df.columns and "Tipo Sesión" not in df.columns:
-        df["Tipo Sesión"] = df["Tipo Sesion"]
-    if "Categoria" in df.columns and "Tipo Sesión" not in df.columns:
-        df["Tipo Sesión"] = df["Categoria"]
-
-    for col in COLUMNAS_DB:
-        if col not in df.columns:
-            if col == "Jugador":
-                df[col] = JUGADORES_INICIALES[0]
-            elif col == "FC Máx Perfil":
-                df[col] = FC_MAX_DEFAULT
-            elif col == "FC Reposo Perfil":
-                df[col] = FC_REPOSO_DEFAULT
-            elif col in ["Fecha", "Tipo Sesión"]:
-                df[col] = ""
-            else:
-                df[col] = 0.0
-
-    df["Jugador"] = df["Jugador"].fillna(JUGADORES_INICIALES[0]).astype(str).str.strip()
-    df.loc[df["Jugador"].isin(["", "nan", "None"]), "Jugador"] = JUGADORES_INICIALES[0]
-
-    df["FC Máx Perfil"] = pd.to_numeric(df["FC Máx Perfil"], errors="coerce").fillna(FC_MAX_DEFAULT).astype(int)
-    df["FC Reposo Perfil"] = pd.to_numeric(df["FC Reposo Perfil"], errors="coerce").fillna(FC_REPOSO_DEFAULT).astype(int)
-
-    df["Fecha"] = pd.to_datetime(df["Fecha"], errors="coerce")
-    df = df.dropna(subset=["Fecha"]).copy()
-    df["Tipo Sesión"] = df.apply(rescatar_categoria_fila, axis=1)
-    return df[COLUMNAS_DB].reset_index(drop=True)
-
-# -------------------------------------------------------------------------
-# 5. CÁLCULO DE INDICADORES ACWR, MONOTONÍA Y TENSIÓN (POR JUGADOR)
-# -------------------------------------------------------------------------
-def analizar_fatiga_jugador(df_jugador):
-    df_j = df_jugador.sort_values(by="Fecha").reset_index(drop=True)
-    ultima_fecha = df_j["Fecha"].max()
-    primera_fecha = df_j["Fecha"].min()
-
-    dias_historial = max((ultima_fecha - primera_fecha).days + 1, 1)
-    semanas_reales = min(max(dias_historial / 7.0, 1.0), 4.0)
-
-    df_diario = df_j.groupby("Fecha", as_index=False).agg({
-        "Carga TRIMP": "sum",
-        "Carga Mecánica": "sum",
-        "Carga sRPE": "sum"
-    })
-
-    fechas_28 = pd.date_range(end=ultima_fecha, periods=28, freq="D")
-    df_28 = pd.DataFrame({"Fecha": fechas_28}).merge(df_diario, on="Fecha", how="left").fillna(0.0)
-
-    aguda_trimp = df_28.tail(7)["Carga TRIMP"].sum()
-    cronica_trimp_total = df_28["Carga TRIMP"].sum()
-    cronica_trimp_sem = (cronica_trimp_total / semanas_reales) if cronica_trimp_total > 0 else 1.0
-    acwr_cv = round(aguda_trimp / cronica_trimp_sem, 2) if cronica_trimp_sem > 0 else 0.0
-
-    aguda_mec = df_28.tail(7)["Carga Mecánica"].sum()
-    cronica_mec_total = df_28["Carga Mecánica"].sum()
-    cronica_mec_sem = (cronica_mec_total / semanas_reales) if cronica_mec_total > 0 else 1.0
-    acwr_mec = round(aguda_mec / cronica_mec_sem, 2) if cronica_mec_sem > 0 else 0.0
-
-    cargas_7d = df_28.tail(7)["Carga sRPE"]
-    media_7d = cargas_7d.mean()
-    std_7d = cargas_7d.std(ddof=0)
-    monotonia = round(media_7d / std_7d, 2) if std_7d > 0 else 0.0
-    tension = round(cargas_7d.sum() * monotonia, 0)
-
-    acwr_max = max(acwr_cv, acwr_mec)
-    if acwr_max < 0.8:
-        estado = "BAJO (Sub-entrenamiento)"
-        color = "#2980b9"
-        rec = "Carga baja frente a tu base. Buen momento para sumar volumen progresivo."
-    elif acwr_max <= 1.3:
-        estado = "OPTIMO (Zona Dulce)"
-        color = "#27ae60"
-        rec = "Equilibrio ideal entre futbol, carrera y fuerza. Riesgo minimo de lesion."
-    elif acwr_max <= 1.5:
-        estado = "MODERADO (Alerta de Fatiga)"
-        color = "#d4ac0d"
-        rec = "Incremento notable de carga semanal. Prioriza sueno, hidratacion y movilidad."
-    else:
-        estado = "PELIGRO (Alto Riesgo de Lesion)"
-        color = "#c0392b"
-        rec = "Pico brusco de carga aguda. Reduce volumen de carrera/pesas y enfocate en regeneracion."
-
-    return {
-        "acwr_cv": acwr_cv,
-        "acwr_mec": acwr_mec,
-        "aguda_trimp": round(aguda_trimp, 1),
-        "aguda_mec": round(aguda_mec, 1),
-        "monotonia": monotonia,
-        "tension": int(tension),
-        "semanas_reales": round(semanas_reales, 1),
-        "estado": estado,
-        "color": color,
-        "recomendacion": rec,
-        "df_diario": df_diario
+    payload = {
+        "message": mensaje_commit,
+        "content": b64_content,
+        "branch": branch
     }
+    if sha:
+        payload["sha"] = sha
+
+    try:
+        r_put = requests.put(url, headers=headers, json=payload, timeout=15)
+        return r_put.status_code in [200, 201]
+    except Exception as e:
+        st.error(f"Error sincronizando con GitHub: {e}")
+        return False
 
 # -------------------------------------------------------------------------
-# 6. GENERADOR DE REPORTE PDF INDIVIDUALIZADO
+# 5. ANÁLISIS DE CARGA AGUDA:CRÓNICA (ACWR) Y REPORTES
 # -------------------------------------------------------------------------
-def generar_pdf_jugador(jugador, fc_max_p, fc_rep_p, df_j, stats):
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=12)
-    pdf.add_page()
+def calcular_acwr_jugador(df_jug, fecha_ref=None):
+    if df_jug.empty:
+        return 0.0, 0.0, 0.0, "Sin datos suficientes"
 
-    # Encabezado institucional
-    pdf.set_fill_color(3, 23, 17)
-    pdf.rect(0, 0, 210, 28, "F")
-    if os.path.exists("logo_lite.png"):
-        try:
-            pdf.image("logo_lite.png", x=10, y=4, w=20)
-        except Exception:
-            pass
+    if fecha_ref is None:
+        fecha_ref = pd.to_datetime(ahora_cr().strftime("%Y-%m-%d"))
+    else:
+        fecha_ref = pd.to_datetime(fecha_ref)
 
-    pdf.set_xy(34, 6)
-    pdf.set_font("Helvetica", "B", 15)
-    pdf.set_text_color(245, 242, 235)
-    pdf.cell(0, 7, f"SOCCER BUDDY LITE PRO - JUGADOR: {limpiar_texto_pdf(jugador).upper()}", ln=True)
+    df_temp = df_jug.copy()
+    df_temp["Fecha_dt"] = pd.to_datetime(df_temp["Fecha"], errors="coerce")
+    df_temp = df_temp.dropna(subset=["Fecha_dt"])
 
-    pdf.set_x(34)
-    pdf.set_font("Helvetica", "", 9)
-    pdf.set_text_color(46, 204, 113)
-    fecha_str = ahora_cr().strftime("%d/%m/%Y %H:%M")
-    pdf.cell(0, 5, f"FC Max: {fc_max_p} bpm | FC Reposo: {fc_rep_p} bpm | Generado: {fecha_str} (CR)", ln=True)
+    # Rellenar calendario diario continuo de los últimos 28 días para que los días de descanso (0)
+    # y días sin sesión reduzcan el promedio móvil de carga aguda correctamente
+    inicio_28 = fecha_ref - timedelta(days=27)
+    rango_dias = pd.date_range(start=inicio_28, end=fecha_ref, freq="D")
+    carga_diaria = df_temp.groupby("Fecha_dt")["Carga sRPE"].sum().reindex(rango_dias, fill_value=0.0)
 
-    # Sección 1: Diagnóstico ACWR
-    pdf.set_y(34)
-    pdf.set_text_color(20, 20, 20)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 7, f"1. DIAGNOSTICO DE FATIGA Y PREVENCION DE LESIONES (Base: {stats['semanas_reales']} sem.)", ln=True)
+    carga_aguda_7d = carga_diaria.iloc[-7:].mean()
+    carga_cronica_28d = carga_diaria.mean()
 
-    pdf.set_fill_color(240, 245, 243)
-    pdf.rect(10, 42, 190, 26, "F")
-    pdf.set_xy(13, 44)
-    pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(95, 6, f"ACWR Cardiovascular: {stats['acwr_cv']} ({stats['estado'].split(' ')[0]})")
-    pdf.cell(90, 6, f"ACWR Mecanico/GPS: {stats['acwr_mec']}", ln=True)
+    if carga_cronica_28d > 0:
+        acwr = round(carga_aguda_7d / carga_cronica_28d, 2)
+    else:
+        acwr = 0.0
 
-    pdf.set_x(13)
-    pdf.set_font("Helvetica", "", 9)
-    pdf.cell(63, 6, f"Monotonia: {stats['monotonia']}")
-    pdf.cell(63, 6, f"Tension (Strain): {stats['tension']} UA")
-    pdf.cell(60, 6, f"Carga Aguda (7d): {stats['aguda_trimp']} TRIMP", ln=True)
+    if acwr == 0:
+        estado = "Sin carga reciente"
+    elif acwr < 0.80:
+        estado = "Subentrenamiento / Descarga"
+    elif 0.80 <= acwr <= 1.30:
+        estado = "Zona Óptima (Sweet Spot)"
+    elif 1.30 < acwr <= 1.50:
+        estado = "Precaución (Carga Alta)"
+    else:
+        estado = "Riesgo Alto de Lesión"
 
-    pdf.set_x(13)
-    pdf.set_font("Helvetica", "I", 8.5)
-    pdf.multi_cell(184, 4.5, f"Recomendacion: {limpiar_texto_pdf(stats['recomendacion'])}")
+    return round(carga_aguda_7d, 1), round(carga_cronica_28d, 1), acwr, estado
 
-    # Sección 2: Gráficos
-    pdf.ln(4)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 7, "2. ANALISIS GRAFICO DE CARGAS MULTIDEPORTE", ln=True)
+def generar_graficos_reporte(df_jug, jugador):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    fig.patch.set_facecolor("#0d0d0d")
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.2, 5.4), dpi=150)
-    fig.patch.set_facecolor("white")
+    df_plot = df_jug.copy().sort_values("Fecha")
+    df_plot["Fecha_corta"] = df_plot["Fecha"].str.slice(5, 10)
 
-    df_d = stats["df_diario"].tail(14)
-    fechas_lbl = df_d["Fecha"].dt.strftime("%d/%m").tolist()
-    ax1.bar(fechas_lbl, df_d["Carga TRIMP"], color="#27ae60", alpha=0.85, label="Carga Cardiovascular (TRIMP)")
-    ax1.plot(fechas_lbl, df_d["Carga Mecánica"], color="#d35400", marker="o", linewidth=2, label="Carga Mecanica / GPS")
-    ax1.set_title("Evolucion Diaria: Cardiovascular vs. Mecanica", fontsize=10, fontweight="bold")
-    ax1.set_ylabel("Unidades (UA)", fontsize=8.5)
-    ax1.legend(fontsize=8, loc="upper left")
-    ax1.grid(axis="y", linestyle="--", alpha=0.4)
-    ax1.tick_params(axis="x", rotation=30, labelsize=8)
+    # Gráfico 1: Evolución de Carga sRPE y TRIMP por sesión
+    ax1 = axes[0]
+    ax1.set_facecolor("#07261d")
+    x = np.arange(len(df_plot))
+    ax1.bar(x - 0.18, df_plot["Carga sRPE"], width=0.36, color="#2ecc71", label="Carga sRPE")
+    ax1.bar(x + 0.18, df_plot["Carga TRIMP"], width=0.36, color="#3498db", label="Carga TRIMP")
+    ax1.set_title(f"Cargas por Sesión - {jugador}", color="#f5f2eb", fontsize=10, fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(df_plot["Fecha_corta"], rotation=45, color="#f5f2eb", fontsize=8)
+    ax1.tick_params(axis="y", colors="#f5f2eb")
+    ax1.legend(facecolor="#031711", edgecolor="#1e7e62", labelcolor="#f5f2eb", fontsize=8)
+    ax1.grid(axis="y", linestyle="--", alpha=0.25, color="#f5f2eb")
 
-    df_cat = df_j.copy()
-    df_cat["CatLimpia"] = df_cat["Tipo Sesión"].apply(limpiar_texto_pdf)
-    res_cat = df_cat.groupby("CatLimpia", as_index=False)[["Carga TRIMP", "Carga Mecánica"]].sum()
+    # Gráfico 2: Distribución de sesiones por Tipo de Sesión
+    ax2 = axes[1]
+    ax2.set_facecolor("#07261d")
+    conteo_tipos = df_plot["Tipo Sesión"].value_counts()
+    colores = ["#2ecc71", "#1abc9c", "#3498db", "#f1c40f", "#e67e22", "#9b59b6", "#95a5a6"]
+    wedges, texts, autotexts = ax2.pie(
+        conteo_tipos.values,
+        labels=[limpiar_texto_pdf(t) for t in conteo_tipos.index],
+        autopct="%1.0f%%",
+        colors=colores[:len(conteo_tipos)],
+        textprops={"color": "#f5f2eb", "fontsize": 8}
+    )
+    ax2.set_title("Distribución por Tipo de Sesión", color="#f5f2eb", fontsize=10, fontweight="bold")
 
-    x_idx = np.arange(len(res_cat))
-    ancho = 0.36
-    ax2.bar(x_idx - ancho/2, res_cat["Carga TRIMP"], width=ancho, color="#0d4234", label="TRIMP Acumulado")
-    ax2.bar(x_idx + ancho/2, res_cat["Carga Mecánica"], width=ancho, color="#2ecc71", label="Carga Mecanica Acumulada")
-    ax2.set_xticks(x_idx)
-    ax2.set_xticklabels(res_cat["CatLimpia"].tolist(), fontsize=8, rotation=12)
-    ax2.set_title("Carga Acumulada por Disciplina / Categoria", fontsize=10, fontweight="bold")
-    ax2.set_ylabel("Carga Total (UA)", fontsize=8.5)
-    ax2.legend(fontsize=8, loc="upper left")
-    ax2.grid(axis="y", linestyle="--", alpha=0.4)
-
-    plt.tight_layout(pad=1.4)
+    plt.tight_layout()
     img_buf = io.BytesIO()
-    fig.savefig(img_buf, format="png")
+    plt.savefig(img_buf, format="png", dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
     img_buf.seek(0)
+    return img_buf
 
-    pdf.image(img_buf, x=10, y=pdf.get_y() + 1, w=190)
-
-    # Página 2: Tabla completa
+def exportar_pdf_jugador(df_jug, jugador, fc_max, fc_rep):
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.set_text_color(20, 20, 20)
-    pdf.cell(0, 8, f"3. HISTORIAL COMPLETO DE {limpiar_texto_pdf(jugador).upper()} ({len(df_j)} REGISTROS)", ln=True)
+    pdf.set_auto_page_break(auto=True, margin=12)
 
-    headers = ["Fecha", "Categoria", "Min", "RPE", "Dist", "Vel/Ritmo", "Spr", "FC Pro", "sRPE", "TRIMP", "C.Mec"]
-    anchos = [21, 45, 11, 10, 13, 22, 10, 14, 14, 15, 15]
-
+    # Encabezado
     pdf.set_fill_color(3, 23, 17)
+    pdf.rect(0, 0, 297, 24, "F")
+    pdf.set_text_color(46, 204, 113)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, limpiar_texto_pdf(f"SOCCER BUDDY LITE PRO - REPORTE DE RENDIMIENTO ({jugador.upper()})"), ln=True)
+    pdf.set_text_color(245, 242, 235)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(0, 6, limpiar_texto_pdf(f"Generado: {ahora_cr().strftime('%Y-%m-%d %H:%M')} (CR) | FC Max: {fc_max} bpm | FC Reposo: {fc_rep} bpm"), ln=True)
+    pdf.ln(6)
+
+    # Resumen ACWR
+    aguda, cronica, acwr, estado = calcular_acwr_jugador(df_jug)
+    pdf.set_text_color(20, 20, 20)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(0, 7, limpiar_texto_pdf(f"Control de Carga (ACWR): {acwr} ({estado}) | Carga Aguda 7d: {aguda} | Carga Cronica 28d: {cronica}"), ln=True)
+    pdf.ln(2)
+
+    # Gráficos
+    if not df_jug.empty:
+        img_buf = generar_graficos_reporte(df_jug.tail(15), jugador)
+        temp_img = "temp_chart_pdf.png"
+        with open(temp_img, "wb") as f:
+            f.write(img_buf.read())
+        pdf.image(temp_img, x=10, w=275)
+        if os.path.exists(temp_img):
+            os.remove(temp_img)
+        pdf.ln(4)
+
+    # Tabla de registros
+    pdf.set_font("Helvetica", "B", 8)
+    pdf.set_fill_color(13, 66, 52)
     pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 7.5)
-    for h, w in zip(headers, anchos):
-        pdf.cell(w, 7, h, border=1, align="C", fill=True)
+
+    cols_pdf = [
+        ("Fecha", 22),
+        ("Tipo Sesión", 56),
+        ("Duración (min)", 20),
+        ("Esfuerzo (1-10)", 18),
+        ("Distancia (km)", 22),
+        ("Sprints", 16),
+        ("FC Promedio (bpm)", 22),
+        ("Carga sRPE", 22),
+        ("Carga TRIMP", 22),
+        ("Carga Mecánica", 24),
+        ("Distancia HSR Est (m)", 26)
+    ]
+
+    for titulo, ancho in cols_pdf:
+        pdf.cell(ancho, 7, limpiar_texto_pdf(titulo), border=1, align="C", fill=True)
     pdf.ln()
 
+    pdf.set_font("Helvetica", "", 7.5)
     pdf.set_text_color(20, 20, 20)
-    pdf.set_font("Helvetica", "", 7.3)
-    df_tabla = df_j.sort_values(by="Fecha", ascending=False)
-
-    for idx_r, (_, r) in enumerate(df_tabla.iterrows()):
-        fill = idx_r % 2 == 1
-        pdf.set_fill_color(244, 247, 246)
-        cat_txt = limpiar_texto_pdf(r["Tipo Sesión"])[:25]
-        dist_txt = f"{r['Distancia (km)']:.1f}" if r["Distancia (km)"] > 0 else "-"
-        spr_txt = str(int(r["Sprints"])) if r["Sprints"] > 0 else "-"
-
-        if r["Tipo Sesión"] == "Salida a correr" and r.get("Ritmo Medio (min/km)", 0) > 0:
-            vel_txt = f"{r['Ritmo Medio (min/km)']:.2f} m/k"
-        elif r.get("Velocidad Máx (km/h)", 0) > 0:
-            vel_txt = f"{r['Velocidad Máx (km/h)']:.1f} km/h"
-        else:
-            vel_txt = "-"
-
-        fila_vals = [
-            pd.to_datetime(r["Fecha"]).strftime("%Y-%m-%d"),
-            cat_txt,
-            str(int(r["Duración (min)"])),
-            str(int(r["Esfuerzo (1-10)"])),
-            dist_txt,
-            vel_txt,
-            spr_txt,
-            str(int(r["FC Promedio (bpm)"])),
-            str(int(r["Carga sRPE"])),
-            f"{r['Carga TRIMP']:.1f}",
-            f"{r['Carga Mecánica']:.1f}"
-        ]
-        for val, w in zip(fila_vals, anchos):
-            align = "L" if w == 45 else "C"
-            pdf.cell(w, 6, val, border=1, align=align, fill=fill)
+    df_sorted = df_jug.sort_values("Fecha", ascending=False)
+    for _, row in df_sorted.iterrows():
+        for col_name, ancho in cols_pdf:
+            val = row.get(col_name, "")
+            txt = limpiar_texto_pdf(val)
+            pdf.cell(ancho, 6, txt[:34], border=1, align="C")
         pdf.ln()
 
     return bytes(pdf.output())
 
 # -------------------------------------------------------------------------
-# 7. CARGA INICIAL DE DATOS
+# 6. INICIALIZACIÓN DE ESTADO Y BARRA LATERAL (PERFILES SIN CONTRASEÑA)
 # -------------------------------------------------------------------------
-if "df_historial" not in st.session_state:
-    df_cargado, estado_sync = cargar_datos_github()
-    st.session_state["df_historial"] = df_cargado
-    st.session_state["estado_sync"] = estado_sync
+if "df_db" not in st.session_state:
+    df_cargado, _ = cargar_datos_github()
+    st.session_state.df_db = df_cargado
 
-if "jugadores_custom" not in st.session_state:
-    st.session_state["jugadores_custom"] = []
+df_db = st.session_state.df_db
 
-if "fc_perfiles_session" not in st.session_state:
-    st.session_state["fc_perfiles_session"] = {}
-
-df_global = st.session_state["df_historial"]
-
-jugadores_en_db = df_global["Jugador"].dropna().unique().tolist() if not df_global.empty else []
-lista_jugadores = []
-for j in JUGADORES_INICIALES + jugadores_en_db + st.session_state["jugadores_custom"]:
-    j_clean = str(j).strip()
-    if j_clean and j_clean not in lista_jugadores:
-        lista_jugadores.append(j_clean)
-
-# -------------------------------------------------------------------------
-# 8. BARRA LATERAL: PERFIL DE JUGADOR, FC INDIVIDUAL Y REGISTRO
-# -------------------------------------------------------------------------
 with st.sidebar:
-    if os.path.exists("logo_lite.png"):
-        st.image("logo_lite.png", use_container_width=True)
+    st.title("⚽ Soccer Buddy LITE")
+    st.caption("Control de Carga GPS & Fisiología")
 
-    st.markdown("### 👤 Perfil del Jugador")
-    jugador_activo = st.selectbox("Jugador Activo", lista_jugadores, index=0)
+    jugadores_en_db = sorted([j for j in df_db["Jugador"].dropna().unique().tolist() if str(j).strip() != ""])
+    lista_jugadores = sorted(list(set(JUGADORES_INICIALES + jugadores_en_db)))
 
-    # Obtener FC Máxima y Reposo propias del jugador seleccionado
-    df_jugador_prev = df_global[df_global["Jugador"] == jugador_activo]
-    if jugador_activo in st.session_state["fc_perfiles_session"]:
-        fc_max_actual, fc_rep_actual = st.session_state["fc_perfiles_session"][jugador_activo]
-    elif not df_jugador_prev.empty:
-        fc_max_actual = int(df_jugador_prev.iloc[-1]["FC Máx Perfil"])
-        fc_rep_actual = int(df_jugador_prev.iloc[-1]["FC Reposo Perfil"])
-    else:
-        fc_max_actual = FC_MAX_DEFAULT
-        fc_rep_actual = FC_REPOSO_DEFAULT
+    jugador_activo = st.selectbox("👤 Perfil de Jugador", lista_jugadores)
 
-    with st.expander(f"❤️ Zonas Cardíacas de {jugador_activo}", expanded=False):
-        c_fc1, c_fc2 = st.columns(2)
-        fc_max_input = c_fc1.number_input("FC Máx (bpm)", min_value=120, max_value=230, value=fc_max_actual, key=f"fcmax_{jugador_activo}")
-        fc_rep_input = c_fc2.number_input("FC Reposo (bpm)", min_value=35, max_value=110, value=fc_rep_actual, key=f"fcrep_{jugador_activo}")
-        st.session_state["fc_perfiles_session"][jugador_activo] = (int(fc_max_input), int(fc_rep_input))
-
-        if not df_jugador_prev.empty:
-            if st.button(f"🔄 Recalcular historial de {jugador_activo}", help="Actualiza el TRIMP y ACWR de todas las sesiones pasadas con esta FC Máx/Reposo"):
-                df_recalculado = recalcular_historial_jugador(df_global, jugador_activo, int(fc_max_input), int(fc_rep_input))
-                st.session_state["df_historial"] = df_recalculado
-                ok, msg = guardar_datos_github(df_recalculado, f"Recalcular FC historial de {jugador_activo}")
-                if ok:
-                    st.success(f"Historial de {jugador_activo} recalculado.")
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-    with st.expander("➕ Agregar nuevo jugador", expanded=False):
-        nuevo_jugador = st.text_input("Nombre del nuevo jugador", placeholder="Ej: Carlos")
-        c_nj1, c_nj2 = st.columns(2)
-        nj_fc_max = c_nj1.number_input("FC Máx inicial", min_value=120, max_value=230, value=195, key="nj_max")
-        nj_fc_rep = c_nj2.number_input("FC Reposo inicial", min_value=35, max_value=110, value=58, key="nj_rep")
+    with st.expander("➕ Crear nuevo perfil (sin contraseña)", expanded=False):
+        nuevo_nombre = st.text_input("Nombre del jugador", placeholder="Ej. Carlos")
         if st.button("Crear Perfil"):
-            nombre_limpio = nuevo_jugador.strip().title()
+            nombre_limpio = nuevo_nombre.strip()
             if nombre_limpio and nombre_limpio not in lista_jugadores:
-                st.session_state["jugadores_custom"].append(nombre_limpio)
-                st.session_state["fc_perfiles_session"][nombre_limpio] = (int(nj_fc_max), int(nj_fc_rep))
-                st.success(f"Perfil '{nombre_limpio}' agregado.")
+                fila_init = {col: 0 for col in COLUMNAS_DB}
+                fila_init["Jugador"] = nombre_limpio
+                fila_init["FC Máx Perfil"] = FC_MAX_DEFAULT
+                fila_init["FC Reposo Perfil"] = FC_REPOSO_DEFAULT
+                fila_init["Fecha"] = ahora_cr().strftime("%Y-%m-%d")
+                fila_init["Tipo Sesión"] = "Descanso (Estiramiento y movilidad)"
+                st.session_state.df_db = pd.concat([st.session_state.df_db, pd.DataFrame([fila_init])], ignore_index=True)
+                guardar_datos_github(st.session_state.df_db, f"Nuevo perfil: {nombre_limpio}")
+                st.success(f"Perfil '{nombre_limpio}' creado.")
                 st.rerun()
-            elif nombre_limpio in lista_jugadores:
-                st.warning("Ese jugador ya existe en la lista.")
+            else:
+                st.warning("Ingresa un nombre válido que no exista aún.")
 
-    st.divider()
-    st.markdown(f"### 📝 Nueva Sesión ({jugador_activo})")
+    # Obtener FC Máx y Reposo del perfil activo
+    df_perfil_actual = st.session_state.df_db[st.session_state.df_db["Jugador"] == jugador_activo]
+    if not df_perfil_actual.empty:
+        fc_max_val = int(df_perfil_actual["FC Máx Perfil"].iloc[-1] or FC_MAX_DEFAULT)
+        fc_rep_val = int(df_perfil_actual["FC Reposo Perfil"].iloc[-1] or FC_REPOSO_DEFAULT)
+    else:
+        fc_max_val = FC_MAX_DEFAULT
+        fc_rep_val = FC_REPOSO_DEFAULT
 
-    categoria_sel = st.selectbox("Categoría de Entrenamiento", CATEGORIAS)
-    cat_limpia_sel = MAPA_CATEGORIAS_LIMPIAS[categoria_sel]
+    with st.expander("❤️ Configuración Fisiológica", expanded=True):
+        fc_max_input = st.number_input("FC Máxima (bpm)", min_value=140, max_value=230, value=fc_max_val)
+        fc_rep_input = st.number_input("FC Reposo (bpm)", min_value=35, max_value=100, value=fc_rep_val)
+        if st.button("🔄 Recalcular Métricas del Perfil"):
+            st.session_state.df_db = recalcular_historial_jugador(
+                st.session_state.df_db, jugador_activo, fc_max_input, fc_rep_input
+            )
+            guardar_datos_github(st.session_state.df_db, f"Recálculo perfil {jugador_activo}")
+            st.success("Métricas históricas recalculadas y sincronizadas.")
+            st.rerun()
 
-    with st.form("form_multideporte", clear_on_submit=True):
-        fecha_ses = st.date_input("Fecha", ahora_cr().date())
-        duracion = st.number_input("Duración Total (min)", min_value=5, max_value=300, value=60)
-        esfuerzo = st.slider("Esfuerzo Percibido (RPE 1-10)", 1, 10, 7)
+# -------------------------------------------------------------------------
+# 7. INTERFAZ PRINCIPAL: REGISTRO DE SESIONES Y PANEL ANALÍTICO
+# -------------------------------------------------------------------------
+st.title(f"📊 Panel de Rendimiento — {jugador_activo}")
 
-        distancia = 0.0
-        vel_max = 0.0
-        ritmo = 0.0
-        sprints = 0
-        cadencia = 0
+tab_registro, tab_analisis, tab_historial = st.tabs([
+    "➕ Registrar Sesión / Descanso",
+    "📈 Análisis y Cargas (ACWR)",
+    "📋 Historial y Exportar PDF"
+])
 
-        if cat_limpia_sel in ["Entrenamiento de Futbol", "Partido futbol 11", "Partido futbol 5"]:
-            st.caption("📡 Datos App Pitch Pulse (Apple Watch)")
-            distancia = st.number_input("Distancia Total (km)", min_value=0.0, max_value=25.0, value=5.5, step=0.1)
-            vel_max = st.number_input("Velocidad Máxima (km/h)", min_value=0.0, max_value=42.0, value=25.0, step=0.5)
-            sprints = st.number_input("Sprints Realizados", min_value=0, max_value=120, value=14)
+# --- TAB 1: REGISTRO DE SESIÓN ---
+with tab_registro:
+    st.subheader("Nueva Entrada en el Historial")
 
-        elif cat_limpia_sel == "Salida a correr":
-            st.caption("⌚ Datos App Entreno (Apple Watch)")
-            distancia = st.number_input("Distancia Total (km)", min_value=0.1, max_value=45.0, value=5.0, step=0.1)
-            ritmo = st.number_input("Ritmo Medio (min/km)", min_value=2.0, max_value=15.0, value=5.15, step=0.05)
-            cadencia = st.number_input("Cadencia Media (spm)", min_value=0, max_value=240, value=168)
+    col_f1, col_f2 = st.columns(2)
+    with col_f1:
+        fecha_sesion = st.date_input("📅 Fecha de la sesión", value=ahora_cr().date())
+    with col_f2:
+        categoria_sel = st.selectbox("🏷️ Tipo de Sesión", CATEGORIAS)
 
-        else:
-            st.caption("⌚ Datos App Entreno - Fuerza (Apple Watch)")
+    cat_limpia = MAPA_CATEGORIAS_LIMPIAS[categoria_sel]
 
-        st.caption(f"❤️ Datos Cardíacos (FC Máx: {fc_max_input} | Rep: {fc_rep_input})")
-        fc_prom = st.number_input("FC Promedio (bpm)", min_value=50, max_value=220, value=150)
-        fc_max_ses = st.number_input("FC Máxima Sesión (bpm)", min_value=60, max_value=230, value=180)
-        calorias = st.number_input("Calorías Activas (kcal)", min_value=0, max_value=3000, value=520)
+    if cat_limpia == "Descanso (Estiramiento y movilidad)":
+        st.info("🧘 **Día de Descanso Activo:** Incluye únicamente estiramiento y movilidad articular. Se registrará con **0 de carga** (sRPE, TRIMP y Mecánica en 0) para reflejar la recuperación real en tu ratio ACWR.")
+        duracion_mov = st.number_input("⏱️ Duración de estiramiento / movilidad (min)", min_value=0, max_value=120, value=20, step=5)
+        if st.button("💾 Guardar Día de Descanso (Carga 0)"):
+            nueva_fila = {
+                "Jugador": jugador_activo,
+                "FC Máx Perfil": int(fc_max_input),
+                "FC Reposo Perfil": int(fc_rep_input),
+                "Fecha": fecha_sesion.strftime("%Y-%m-%d"),
+                "Tipo Sesión": cat_limpia,
+                "Duración (min)": int(duracion_mov),
+                "Esfuerzo (1-10)": 0,
+                "Distancia (km)": 0.0,
+                "Velocidad Máx (km/h)": 0.0,
+                "Ritmo Medio (min/km)": 0.0,
+                "Sprints": 0,
+                "Cadencia (spm)": 0,
+                "FC Promedio (bpm)": int(fc_rep_input),
+                "FC Máxima (bpm)": int(fc_rep_input),
+                "Calorías Activas (kcal)": 0,
+                "Carga sRPE": 0.0,
+                "Carga TRIMP": 0.0,
+                "Carga Mecánica": 0.0,
+                "Eficiencia CV": 0.0,
+                "Densidad Sprints (sp/min)": 0.0,
+                "Distancia HSR Est (m)": 0.0
+            }
+            st.session_state.df_db = pd.concat([st.session_state.df_db, pd.DataFrame([nueva_fila])], ignore_index=True)
+            guardar_datos_github(st.session_state.df_db, f"Descanso registrado - {jugador_activo}")
+            st.success("✅ Día de descanso (estiramiento y movilidad) guardado con Carga 0.")
+            st.rerun()
 
-        guardar_btn = st.form_submit_button(f"💾 Guardar en perfil de {jugador_activo}")
+    else:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            duracion = st.number_input("⏱️ Duración (min)", min_value=5, max_value=240, value=60, step=5)
+            esfuerzo = st.slider("🔥 Esfuerzo Percibido RPE (1-10)", min_value=1, max_value=10, value=7)
+            calorias = st.number_input("⚡ Calorías Activas (kcal)", min_value=0, max_value=3000, value=500, step=10)
 
-        if guardar_btn:
+        with c2:
+            fc_prom = st.number_input("💓 FC Promedio (bpm)", min_value=60, max_value=220, value=148)
+            fc_max_ses = st.number_input("❤️‍🔥 FC Máxima Sesión (bpm)", min_value=70, max_value=230, value=182)
+            cadencia = st.number_input("👟 Cadencia (spm)", min_value=0, max_value=240, value=155 if cat_limpia != "Entrenamiento de fuerza" else 0)
+
+        with c3:
+            if cat_limpia == "Entrenamiento de fuerza":
+                distancia = 0.0
+                vel_max = 0.0
+                ritmo = 0.0
+                sprints = 0
+                st.caption("Para fuerza se calcula carga interna (sRPE/TRIMP) y carga mecánica muscular.")
+            elif cat_limpia == "Salida a correr":
+                distancia = st.number_input("📏 Distancia (km)", min_value=0.0, max_value=50.0, value=5.0, step=0.1)
+                ritmo = st.number_input("⏱️ Ritmo Medio (min/km)", min_value=0.0, max_value=15.0, value=5.0, step=0.05)
+                vel_max = round(60.0 / ritmo, 1) if ritmo > 0 else 0.0
+                sprints = 0
+            else:
+                # Futbol, Partido 11, Partido 5 o Entrenamiento extra
+                distancia = st.number_input("📏 Distancia (km)", min_value=0.0, max_value=30.0, value=6.5 if cat_limpia != "Entrenamiento extra" else 2.0, step=0.1)
+                vel_max = st.number_input("🚀 Velocidad Máx (km/h)", min_value=0.0, max_value=40.0, value=26.5 if cat_limpia != "Entrenamiento extra" else 20.0, step=0.5)
+                sprints = st.number_input("⚡ Sprints", min_value=0, max_value=150, value=18 if cat_limpia != "Entrenamiento extra" else 5, step=1)
+                ritmo = round(duracion / distancia, 2) if distancia > 0 else 0.0
+
+        if st.button("💾 Guardar Sesión en Historial"):
             metricas = calcular_metricas_sesion(
-                cat_limpia_sel, duracion, esfuerzo, distancia, vel_max,
-                ritmo, sprints, cadencia, fc_prom, fc_max_input, fc_rep_input
+                cat_limpia=cat_limpia,
+                duracion=duracion,
+                esfuerzo=esfuerzo,
+                distancia=distancia,
+                vel_max=vel_max,
+                ritmo=ritmo,
+                sprints=sprints,
+                cadencia=cadencia,
+                fc_prom=fc_prom,
+                fc_max_p=fc_max_input,
+                fc_rep_p=fc_rep_input
             )
             nueva_fila = {
                 "Jugador": jugador_activo,
                 "FC Máx Perfil": int(fc_max_input),
                 "FC Reposo Perfil": int(fc_rep_input),
-                "Fecha": pd.to_datetime(fecha_ses),
-                "Tipo Sesión": cat_limpia_sel,
+                "Fecha": fecha_sesion.strftime("%Y-%m-%d"),
+                "Tipo Sesión": cat_limpia,
                 "Duración (min)": int(duracion),
                 "Esfuerzo (1-10)": int(esfuerzo),
                 "Distancia (km)": round(float(distancia), 2),
@@ -636,111 +624,70 @@ with st.sidebar:
                 "Calorías Activas (kcal)": int(calorias),
                 **metricas
             }
-            df_actualizado = pd.concat([df_global, pd.DataFrame([nueva_fila])], ignore_index=True)
-            df_actualizado = normalizar_dataframe(df_actualizado)
-            st.session_state["df_historial"] = df_actualizado
+            st.session_state.df_db = pd.concat([st.session_state.df_db, pd.DataFrame([nueva_fila])], ignore_index=True)
+            guardar_datos_github(st.session_state.df_db, f"Nueva sesión {cat_limpia} - {jugador_activo}")
+            st.success(f"✅ Sesión '{cat_limpia}' guardada y sincronizada.")
+            st.rerun()
 
-            ok, msg = guardar_datos_github(df_actualizado, f"Nueva sesion {jugador_activo}: {cat_limpia_sel}")
-            if ok:
-                st.success(f"Sesión guardada para {jugador_activo}.")
-                st.rerun()
-            else:
-                st.error(msg)
+# --- TAB 2: ANÁLISIS Y CARGAS ---
+with tab_analisis:
+    df_jug = st.session_state.df_db[st.session_state.df_db["Jugador"] == jugador_activo].copy()
 
-    st.divider()
-    estado = st.session_state.get("estado_sync", "")
-    if estado == "github_ok":
-        st.caption("☁️ Sincronizado con GitHub")
-    elif estado == "github_nuevo":
-        st.caption("☁️ Listo para crear Excel en GitHub")
+    if df_jug.empty:
+        st.info("Aún no hay sesiones registradas para este jugador.")
     else:
-        st.caption(f"⚠️ Estado almacenamiento: {estado}")
+        aguda, cronica, acwr, estado = calcular_acwr_jugador(df_jug)
 
-# -------------------------------------------------------------------------
-# 9. CUERPO PRINCIPAL (FILTRADO ESTRICTAMENTE POR JUGADOR ACTIVO)
-# -------------------------------------------------------------------------
-df_jugador = df_global[df_global["Jugador"] == jugador_activo].copy()
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Ratio Aguda:Crónica (ACWR)", f"{acwr}", delta=estado)
+        m2.metric("Carga Aguda (7 días)", f"{aguda}")
+        m3.metric("Carga Crónica (28 días)", f"{cronica}")
+        sesiones_activas = len(df_jug[df_jug["Tipo Sesión"] != "Descanso (Estiramiento y movilidad)"])
+        dias_descanso = len(df_jug[df_jug["Tipo Sesión"] == "Descanso (Estiramiento y movilidad)"])
+        m4.metric("Sesiones / Descansos", f"{sesiones_activas} / {dias_descanso}")
 
-col_tit, col_pdf = st.columns([3, 1])
-with col_tit:
-    st.title(f"⚽ Soccer Buddy LITE — {jugador_activo}")
-    st.caption(f"Panel Individual Multideporte | FC Máx: {fc_max_input} bpm • FC Reposo: {fc_rep_input} bpm")
+        st.markdown("---")
+        img_buf = generar_graficos_reporte(df_jug.tail(15), jugador_activo)
+        st.image(img_buf, use_container_width=True)
 
-if not df_jugador.empty:
-    stats = analizar_fatiga_jugador(df_jugador)
+# --- TAB 3: HISTORIAL Y EXPORTACIÓN ---
+with tab_historial:
+    df_jug = st.session_state.df_db[st.session_state.df_db["Jugador"] == jugador_activo].copy()
 
-    with col_pdf:
-        st.write("")
-        pdf_bytes = generar_pdf_jugador(jugador_activo, fc_max_input, fc_rep_input, df_jugador, stats)
-        st.download_button(
-            label=f"📄 Descargar PDF ({jugador_activo})",
-            data=pdf_bytes,
-            file_name=f"Reporte_SoccerBuddy_{limpiar_texto_pdf(jugador_activo)}_{ahora_cr().strftime('%Y%m%d')}.pdf",
-            mime="application/pdf"
-        )
+    if df_jug.empty:
+        st.info("No hay registros disponibles para exportar.")
+    else:
+        df_mostrar = df_jug.sort_values("Fecha", ascending=False).reset_index(drop=True)
+        st.dataframe(df_mostrar, use_container_width=True)
 
-    # Banner Semáforo ACWR
-    st.markdown(f"""
-        <div style="background-color:{stats['color']}; padding:18px; border-radius:10px; text-align:center; margin-bottom:14px;">
-            <h2 style="color:white !important; margin:0;">ACWR Cardiovascular: {stats['acwr_cv']} &nbsp;|&nbsp; ACWR Mecánico: {stats['acwr_mec']}</h2>
-            <h4 style="color:white !important; margin:6px 0 0 0;">{stats['estado']} (Base: {stats['semanas_reales']} semanas)</h4>
-        </div>
-    """, unsafe_allow_html=True)
-    st.info(f"🛡️ **Diagnóstico para {jugador_activo}:** {stats['recomendacion']}")
+        col_d1, col_d2 = st.columns(2)
+        with col_d1:
+            pdf_bytes = exportar_pdf_jugador(df_jug, jugador_activo, fc_max_input, fc_rep_input)
+            st.download_button(
+                label="📄 Descargar Reporte PDF con Gráficos",
+                data=pdf_bytes,
+                file_name=f"Soccer_Buddy_{jugador_activo}_{ahora_cr().strftime('%Y%m%d')}.pdf",
+                mime="application/pdf"
+            )
+        with col_d2:
+            excel_buf = io.BytesIO()
+            st.session_state.df_db.to_excel(excel_buf, index=False, engine="openpyxl")
+            st.download_button(
+                label="📊 Descargar Excel Completo (.xlsx)",
+                data=excel_buf.getvalue(),
+                file_name=DB_FILE,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
 
-    # KPIs de Prevención de Lesiones
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Carga Aguda CV (7d)", f"{stats['aguda_trimp']} TRIMP")
-    k2.metric("Carga Aguda Mecánica (7d)", f"{stats['aguda_mec']} UA")
-    k3.metric("Monotonía Semanal", f"{stats['monotonia']}", help="Ideal < 1.5. Valores altos indican falta de días de descarga.")
-    k4.metric("Tensión (Strain)", f"{stats['tension']} UA")
-
-    st.divider()
-
-    # Gráficos interactivos del jugador
-    g1, g2 = st.columns(2)
-    with g1:
-        st.markdown("#### 📈 Evolución Diaria de Carga")
-        df_chart_d = stats["df_diario"].tail(14).copy()
-        df_chart_d["Día"] = df_chart_d["Fecha"].dt.strftime("%d/%m")
-        st.bar_chart(df_chart_d.set_index("Día")[["Carga TRIMP", "Carga Mecánica"]])
-
-    with g2:
-        st.markdown("#### 🏅 Carga Acumulada por Disciplina")
-        df_cat_sum = df_jugador.groupby("Tipo Sesión", as_index=False)[["Carga TRIMP", "Carga Mecánica"]].sum()
-        st.bar_chart(df_cat_sum.set_index("Tipo Sesión")[["Carga TRIMP", "Carga Mecánica"]])
-
-    st.divider()
-
-    # Historial y eliminación individual
-    st.markdown(f"#### 📋 Historial de Sesiones — {jugador_activo} ({len(df_jugador)} registros)")
-    df_vista = df_jugador.sort_values(by="Fecha", ascending=False).copy()
-    df_vista["ID_Global"] = df_vista.index
-    df_vista["Fecha"] = df_vista["Fecha"].dt.strftime("%Y-%m-%d")
-
-    cols_mostrar = [
-        "Fecha", "Tipo Sesión", "Duración (min)", "Esfuerzo (1-10)",
-        "Distancia (km)", "Velocidad Máx (km/h)", "Ritmo Medio (min/km)",
-        "Sprints", "FC Promedio (bpm)", "Carga sRPE", "Carga TRIMP", "Carga Mecánica"
-    ]
-    st.dataframe(df_vista[cols_mostrar], use_container_width=True, hide_index=True)
-
-    with st.expander(f"🗑️ Eliminar un registro de {jugador_activo}"):
-        opciones_borrar = {
-            f"{row['Fecha']} | {row['Tipo Sesión']} ({row['Duración (min)']} min - {row['Carga TRIMP']} TRIMP)": row["ID_Global"]
-            for _, row in df_vista.iterrows()
-        }
-        sel_borrar = st.selectbox("Selecciona la sesión a eliminar", list(opciones_borrar.keys()))
-        if st.button("Eliminar Sesión Seleccionada"):
-            idx_global_borrar = opciones_borrar[sel_borrar]
-            df_sin_fila = df_global.drop(index=idx_global_borrar).reset_index(drop=True)
-            st.session_state["df_historial"] = df_sin_fila
-            ok, msg = guardar_datos_github(df_sin_fila, f"Eliminar sesion de {jugador_activo}")
-            if ok:
+        with st.expander("🗑️ Eliminar un registro del historial"):
+            opciones_borrar = [
+                f"{idx} | {row['Fecha']} — {row['Tipo Sesión']} (sRPE: {row['Carga sRPE']})"
+                for idx, row in df_jug.sort_values("Fecha", ascending=False).iterrows()
+            ]
+            sel_borrar = st.selectbox("Selecciona el registro a eliminar", opciones_borrar)
+            if st.button("Eliminar Registro Seleccionado"):
+                idx_a_borrar = int(sel_borrar.split(" | ")[0])
+                st.session_state.df_db = st.session_state.df_db.drop(index=idx_a_borrar).reset_index(drop=True)
+                guardar_datos_github(st.session_state.df_db, f"Registro eliminado - {jugador_activo}")
                 st.success("Registro eliminado correctamente.")
                 st.rerun()
-            else:
-                st.error(msg)
-
-else:
-    st.info(f"👋 ¡Bienvenido, **{jugador_activo}**! Aún no tienes entrenamientos registrados en tu perfil. Usa el panel de la izquierda para ingresar tu primera sesión de fútbol, carrera o fuerza.")
